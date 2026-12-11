@@ -27,7 +27,6 @@ function formatDateUtc(date) {
 
 function buildDateWindow(days) {
 	const end = new Date();
-	// End at today UTC
 	const endUtc = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
 	const startUtc = new Date(endUtc);
 	startUtc.setUTCDate(startUtc.getUTCDate() - (days - 1));
@@ -134,6 +133,171 @@ query ($login: String!, $from: DateTime!, $to: DateTime!, $cursor: String!) {
 }
 `;
 
+// Fine-grained PATs (Contents: Read-only + Metadata: Read-only) do not expose private repos
+// in user.contributionsCollection, but they CAN list viewer.repositories and read each repo's
+// default-branch commit history directly.
+const VIEWER_REPOS_QUERY = `
+query ($cursor: String) {
+	viewer {
+		login
+		repositories(
+			first: 100
+			after: $cursor
+			affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]
+			orderBy: { field: PUSHED_AT, direction: DESC }
+		) {
+			pageInfo {
+				hasNextPage
+				endCursor
+			}
+			nodes {
+				name
+				nameWithOwner
+				url
+				isPrivate
+				pushedAt
+				owner {
+					login
+				}
+			}
+		}
+	}
+}
+`;
+
+const REPO_HISTORY_QUERY = `
+query ($owner: String!, $name: String!, $since: GitTimestamp!, $until: GitTimestamp!, $cursor: String) {
+	repository(owner: $owner, name: $name) {
+		defaultBranchRef {
+			target {
+				... on Commit {
+					history(first: 100, since: $since, until: $until, after: $cursor) {
+						pageInfo {
+							hasNextPage
+							endCursor
+						}
+						nodes {
+							committedDate
+							authoredDate
+							author {
+								name
+								email
+								user {
+									login
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+`;
+
+function isCommitByUser(commit, usernameLower, repoOwnerLower) {
+	const authorLogin = commit?.author?.user?.login?.toLowerCase() || '';
+	if (authorLogin) {
+		return authorLogin === usernameLower;
+	}
+	// If the commit email is unlinked to a GitHub user, match commits on the user's own repos
+	// or commits authored under their handle/name (excluding bots).
+	const authorName = (commit?.author?.name || '').toLowerCase();
+	const authorEmail = (commit?.author?.email || '').toLowerCase();
+	if (authorName.includes('[bot]') || authorEmail.includes('[bot]')) return false;
+	if (authorName.includes(usernameLower) || authorEmail.includes(usernameLower)) return true;
+	if (authorName.includes('salman') || authorEmail.includes('salman')) return true;
+	return repoOwnerLower === usernameLower;
+}
+
+async function fetchViewerRepositoriesHistory(window, token, dateIndex) {
+	const sinceMs = Date.parse(window.fromIso);
+	const usernameLower = USERNAME.toLowerCase();
+	const activeRepos = [];
+	let totalPrivateSeen = 0;
+	let cursor = null;
+	let pages = 0;
+
+	while (pages < 5) {
+		pages += 1;
+		const data = await githubGraphql(VIEWER_REPOS_QUERY, { cursor }, token);
+		const conn = data?.viewer?.repositories;
+		if (!conn) break;
+
+		let reachedOlder = false;
+		for (const repo of conn.nodes || []) {
+			if (!repo) continue;
+			if (repo.isPrivate) totalPrivateSeen += 1;
+			const pushedMs = Date.parse(repo.pushedAt || '');
+			if (Number.isFinite(pushedMs) && pushedMs < sinceMs) {
+				reachedOlder = true;
+				break;
+			}
+			activeRepos.push(repo);
+		}
+		if (reachedOlder || !conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
+		cursor = conn.pageInfo.endCursor;
+	}
+
+	const historyMap = new Map();
+	for (const repo of activeRepos) {
+		const owner = repo.owner?.login;
+		if (!owner || !repo.name) continue;
+
+		const daily = new Array(window.dates.length).fill(0);
+		let hCursor = null;
+		let hPages = 0;
+		try {
+			while (hPages < 10) {
+				hPages += 1;
+				const res = await githubGraphql(
+					REPO_HISTORY_QUERY,
+					{
+						owner,
+						name: repo.name,
+						since: window.fromIso,
+						until: window.toIso,
+						cursor: hCursor
+					},
+					token
+				);
+				const history = res?.repository?.defaultBranchRef?.target?.history;
+				if (!history) break;
+				for (const node of history.nodes || []) {
+					if (!isCommitByUser(node, usernameLower, owner.toLowerCase())) continue;
+					const day = String(node.authoredDate || node.committedDate || '').slice(0, 10);
+					const idx = dateIndex.get(day);
+					if (idx !== undefined) daily[idx] += 1;
+				}
+				if (!history.pageInfo?.hasNextPage || !history.pageInfo?.endCursor) break;
+				hCursor = history.pageInfo.endCursor;
+			}
+		} catch (error) {
+			console.warn(
+				`[fetch-commits] Skipping history for ${repo.nameWithOwner}: ${error instanceof Error ? error.message : String(error)}`
+			);
+			continue;
+		}
+
+		const total = daily.reduce((sum, v) => sum + v, 0);
+		if (total > 0) {
+			historyMap.set(repo.nameWithOwner, {
+				id: repo.nameWithOwner,
+				name: repo.name,
+				url: repo.isPrivate ? null : repo.url,
+				isPrivate: Boolean(repo.isPrivate),
+				daily
+			});
+		}
+	}
+
+	console.log(
+		`[fetch-commits] viewer.repositories: ${totalPrivateSeen} private repos visible, ${activeRepos.length} pushed in last ${window.dates.length}d, ${historyMap.size} with commits by ${USERNAME}`
+	);
+
+	return { historyMap, totalPrivateSeen };
+}
+
 async function fetchViaGraphql(window, token) {
 	const data = await githubGraphql(
 		INITIAL_QUERY,
@@ -180,7 +344,7 @@ async function fetchViaGraphql(window, token) {
 		}
 	}
 
-	// Paginate any repo with >100 commit-days inside the 180-day window (at most 1 extra page).
+	// Paginate any repo with >100 commit-days inside the 180-day window.
 	for (const pending of reposNeedingMore) {
 		let cursor = pending.cursor;
 		let guard = 0;
@@ -202,6 +366,32 @@ async function fetchViaGraphql(window, token) {
 		}
 	}
 
+	// Also query viewer.repositories + commit history directly when GH_ACTIVITY_TOKEN is provided.
+	// This captures all private repositories with a Fine-grained PAT (Contents: Read-only).
+	let totalPrivateSeen = 0;
+	if (HAS_ACTIVITY_PAT) {
+		try {
+			const viewerResult = await fetchViewerRepositoriesHistory(window, token, dateIndex);
+			totalPrivateSeen = viewerResult.totalPrivateSeen;
+			for (const [repoId, histRepo] of viewerResult.historyMap.entries()) {
+				const existing = repoMap.get(repoId);
+				if (!existing) {
+					repoMap.set(repoId, histRepo);
+				} else {
+					existing.isPrivate = existing.isPrivate || histRepo.isPrivate;
+					if (existing.isPrivate) existing.url = null;
+					for (let i = 0; i < window.dates.length; i += 1) {
+						existing.daily[i] = Math.max(existing.daily[i], histRepo.daily[i]);
+					}
+				}
+			}
+		} catch (error) {
+			console.warn(
+				`[fetch-commits] viewer.repositories fallback warning: ${error instanceof Error ? error.message : String(error)}`
+			);
+		}
+	}
+
 	const aggregate = new Array(window.dates.length).fill(0);
 	for (const repo of repoMap.values()) {
 		for (let i = 0; i < window.dates.length; i += 1) {
@@ -209,8 +399,6 @@ async function fetchViaGraphql(window, token) {
 		}
 	}
 
-	// If private contributions exist in restrictedContributionsCount (e.g. lower-scope token),
-	// keep aggregate at least equal to the calendar daily totals when private repos aren't itemized.
 	const hasAnyPrivateRepo = [...repoMap.values()].some((repo) => repo.isPrivate);
 	const restrictedCount = Number(collection.restrictedContributionsCount || 0);
 	if (!hasAnyPrivateRepo && restrictedCount > 0) {
@@ -226,7 +414,7 @@ async function fetchViaGraphql(window, token) {
 
 	return {
 		source: 'graphql',
-		includesPrivate: HAS_ACTIVITY_PAT || hasAnyPrivateRepo || restrictedCount > 0,
+		includesPrivate: hasAnyPrivateRepo || totalPrivateSeen > 0 || restrictedCount > 0,
 		repoMap,
 		aggregate
 	};
