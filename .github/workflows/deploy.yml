@@ -3,11 +3,18 @@ name: Deploy to GitHub Pages
 on:
   push:
     branches: 'main'
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
   pages: write
   id-token: write
+
+concurrency:
+  group: 'pages'
+  cancel-in-progress: false
 
 jobs:
   build_site:
@@ -16,6 +23,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -23,6 +35,13 @@ jobs:
 
       - name: Install dependencies
         run: bun install
+
+      - name: Fetch GitHub commit activity (rolling 6 months)
+        env:
+          GH_ACTIVITY_TOKEN: ${{ secrets.GH_ACTIVITY_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_USERNAME: maroozm
+        run: node scripts/fetch-commits.mjs
 
       - name: Build
         run: bun run build

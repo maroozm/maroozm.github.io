@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://maroozm.github.io/sitemap.xml
